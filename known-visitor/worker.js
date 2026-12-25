@@ -2312,9 +2312,10 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS crm (site TEXT, vid TEXT, status TEXT, notes TEXT, follow_up TEXT, owner TEXT, updated TEXT, PRIMARY KEY (site, vid))`,
   `CREATE INDEX IF NOT EXISTS ix_ev_vid ON events (site, vid, ts)`,
   `CREATE TABLE IF NOT EXISTS reps (slug TEXT PRIMARY KEY, name TEXT, first TEXT, phone TEXT, email TEXT, active INTEGER DEFAULT 1)`,
-  `CREATE TABLE IF NOT EXISTS rephits (slug TEXT, day TEXT, src TEXT, n INTEGER, PRIMARY KEY (slug, day, src))`
+  `CREATE TABLE IF NOT EXISTS rephits (slug TEXT, day TEXT, src TEXT, n INTEGER, PRIMARY KEY (slug, day, src))`,
+  `CREATE TABLE IF NOT EXISTS paid (cs TEXT PRIMARY KEY, sub TEXT, offer TEXT, at TEXT, ended TEXT)`
 ];
-async function ensure(db) { if (!globalThis.__kv_schema) { await db.batch(SCHEMA.map(s => db.prepare(s))); try { await db.prepare(`ALTER TABLE events ADD COLUMN detail TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE events ADD COLUMN lang TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE sites ADD COLUMN owner_email TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE sites ADD COLUMN report_email TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE sites ADD COLUMN crm_url TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE sites ADD COLUMN hubspot_token TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE sites ADD COLUMN ref TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE sites ADD COLUMN brand TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE leads ADD COLUMN ref TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE leads ADD COLUMN phone TEXT`).run(); } catch { } globalThis.__kv_schema = 1; } }
+async function ensure(db) { if (!globalThis.__kv_schema) { await db.batch(SCHEMA.map(s => db.prepare(s))); try { await db.prepare(`ALTER TABLE events ADD COLUMN detail TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE events ADD COLUMN lang TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE sites ADD COLUMN owner_email TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE sites ADD COLUMN report_email TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE sites ADD COLUMN crm_url TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE sites ADD COLUMN hubspot_token TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE sites ADD COLUMN ref TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE sites ADD COLUMN brand TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE leads ADD COLUMN ref TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE leads ADD COLUMN phone TEXT`).run(); } catch { } try { await db.prepare(`ALTER TABLE sites ADD COLUMN plan_cs TEXT`).run(); } catch { } globalThis.__kv_schema = 1; } }
 
 const json = (o, status = 200, h = {}) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json", "cache-control": "no-store", ...h } });
 const s = (v, n) => v == null ? null : String(v).slice(0, n);
@@ -2478,6 +2479,7 @@ async function alert(env, site, text, vid, day, ev) {
   if (!site.alert_webhook && !site.crm_url && !site.hubspot_token && !mailOn) return;
   const r = await env.DB.prepare(`INSERT OR IGNORE INTO alerts (site,vid,day) VALUES (?,?,?)`).bind(site.site, vid, day).run();
   if (!r.meta || !r.meta.changes) return;
+  if (!(await access(env, site)).open) return;
   await notify(env, site, text, true);
   if (mailOn) await sendMail(env, site.report_email, `${brandOf(site)}: ${text.slice(0, 80)}`, `${text}\n\nOpen your dashboard: ${ORIGIN}/dash?s=${site.site}&t=${site.token}\n\nChange where alerts go: ${ORIGIN}/settings?s=${site.site}&t=${site.token}`);
   if (ev) await crmPush(env, site, ev);
@@ -2652,12 +2654,56 @@ function manifest(request, base, site) {
 // ---------------------------------------------------------------- signup, install, requests
 const PAGE_CSS = `*{box-sizing:border-box}body{margin:0;background:#fff;color:#12151c;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}main{max-width:720px;margin:0 auto;padding:28px 18px 60px}h1{font-size:2rem;letter-spacing:-.02em;margin:.2em 0}h2{font-size:1.15rem;margin:1.6em 0 .4em}p,li{color:#3a4152}.k{font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:#2f5bea;font-weight:700}a{color:#2f5bea}input,select,textarea,button{font:inherit;width:100%;padding:13px;border-radius:10px;border:1px solid #cfd4df;margin:6px 0}button{background:#2f5bea;color:#fff;border:0;font-weight:700;cursor:pointer}code{display:block;background:#f7f8fb;border:1px solid #e6e8ee;border-radius:10px;padding:12px;overflow-x:auto;white-space:pre-wrap;word-break:break-all;font-size:13px;margin:8px 0}.c{background:#f7f8fb;border:1px solid #e6e8ee;border-radius:12px;padding:14px 18px;margin:14px 0}.ok{background:#eefaf3;border-color:#bfe6cf}`;
 const shell = (title, inner) => new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} | Who's There</title><style>${PAGE_CSS}</style></head><body><main><div class="k">Who's There · AIrecommend.ai</div>${inner}</main></body></html>`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
-function signupPage(base, ref) {
-  return shell("Get started", `<h1>Get your install code</h1><p>Takes about two minutes. You get a private dashboard and one line of code to put on your website. A consent banner is included, so visitors choose before anything is stored.</p>
+// ---- Paid plans ----
+// The free period is off until settings has k='trial', v='<days>|<ISO date it starts>'. With no such row, every site stays open.
+// Rows in `paid` are written by the content-studio worker, which gets Stripe's signed messages. sites.plan_cs points to one, or is 'house' for our own sites.
+const PLAN_SITES = { whosthere_starter: 1, whosthere_growth: 3, whosthere_pro: 10, whosthere_agency: 50 };
+const PAY = [["Starter", "1 website", "7sYeVd9VXcwt0czaWr1ck0H"], ["Growth", "up to 3 websites", "14A00j3xzgMJbVhaWr1ck0I"], ["Pro", "up to 10 websites", "9B614nfghdAx5wTaWr1ck0J"], ["Agency", "up to 50 websites", "aFa4gz1prcwt9N9d4z1ck0K"]];
+const GATED = new Set(["/dash", "/dash.csv", "/dash.json", "/live", "/company", "/digest", "/crm", "/crm/lead", "/api/crm/update"]);
+const CANCEL_URL = "https://diy-helper.scott-tischler.workers.dev/book?tool=whosthere&amp;plan=cancel";
+const orderOf = (env, cs) => /^cs_[A-Za-z0-9_]{10,200}$/.test(cs || "") ? env.DB.prepare(`SELECT * FROM paid WHERE cs=?`).bind(cs).first() : null;
+async function trialRule(env) {
+  const [d, from] = String((await env.DB.prepare(`SELECT v FROM settings WHERE k='trial'`).first())?.v || "").split("|"), days = Number(d);
+  return days > 0 && !isNaN(Date.parse(from)) ? { days, from: Date.parse(from) } : null;
+}
+// Returns { open, until }: until is the end of the free period, only while it matters.
+async function access(env, site) {
+  const rule = await trialRule(env); if (!rule || site.plan_cs === "house") return { open: true };
+  const o = await orderOf(env, site.plan_cs); if (o && !o.ended) return { open: true };
+  const until = Math.max(Date.parse(site.created) || 0, rule.from) + rule.days * 864e5;
+  return { open: Date.now() < until, until };
+}
+const longDay = ms => new Date(ms).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "America/Chicago" });
+const payLinks = site => `<ul>${PAY.map(([n, w, id]) => `<li><a href="https://buy.stripe.com/${id}?client_reference_id=${esc(site.site)}" rel="noopener">${n}</a>: ${w}</li>`).join("")}</ul>`;
+const lockedPage = site => shell("Your free time is over", `<h1>Your free time with ${esc(brandOf(site))} is over</h1><p>Your numbers for ${esc(site.name)} are safe, and we're still counting. Pick a plan to see them again.</p>${payLinks(site)}<p>Prices are on the next page before you pay. The page opens again within a minute of paying by card.</p>`);
+// Checks one private page. Returns null to let it through, or the answer to send instead.
+async function gate(request, env, u, p) {
+  if (!GATED.has(p)) return null;
+  let key = u.searchParams.get("s") || "", tok = u.searchParams.get("t") || "";
+  if (request.method === "POST") { try { const b = await request.clone().json(); key = String(b.s || ""); tok = String(b.t || ""); } catch { return null; } }
+  await ensure(env.DB);
+  const site = await env.DB.prepare(`SELECT * FROM sites WHERE site=?`).bind(key).first(); if (!site || !tok || tok !== site.token) return null;
+  const a = await access(env, site); if (a.open) return a.until ? { note: `<p style="margin:0;padding:10px 16px;background:#fff4d6;color:#5c3d00;font:15px/1.5 system-ui,sans-serif">Free until ${longDay(a.until)}. Pick a plan to keep going: ${PAY.map(([n, , id]) => `<a style="color:#5c3d00" href="https://buy.stripe.com/${id}?client_reference_id=${esc(site.site)}" rel="noopener">${n}</a>`).join(", ")}.</p>` } : null;
+  if (p === "/dash" || p === "/company" || p === "/crm" || p === "/crm/lead") { const r = lockedPage(site); return { stop: new Response(r.body, { status: 402, headers: r.headers }) }; }
+  return { stop: json({ error: "Your free time is over. Open your dashboard to pick a plan." }, 402) };
+}
+async function paidPage(env, base, cs) {
+  await ensure(env.DB);
+  const o = await orderOf(env, cs), head = { "referrer-policy": "no-referrer" };
+  const send = r => { for (const [k, v] of Object.entries(head)) r.headers.set(k, v); return r; };
+  if (!o) return send(shell("Payment", `<h1>We're waiting for your payment to clear</h1><p>Cards usually show up here within a minute. Reload this page to check again.</p><p>Still nothing after ten minutes? <a href="https://diy-helper.scott-tischler.workers.dev/book?tool=whosthere">Tell Scott</a> and we'll sort it out.</p>`));
+  if (o.ended) return send(shell("Your plan has ended", `<h1>Your plan has ended</h1><p>You won't be charged again. You can start a new plan from your dashboard.</p>`));
+  const mine = (await env.DB.prepare(`SELECT site,name,token FROM sites WHERE plan_cs=? ORDER BY created`).bind(cs).all()).results || [], max = PLAN_SITES[o.offer] || 1;
+  const list = mine.length ? `<ul>${mine.map(x => `<li><b>${esc(x.name)}</b>: <a href="${base}/dash?s=${esc(x.site)}&amp;t=${esc(x.token)}">Open dashboard</a> or <a href="${base}/install?s=${esc(x.site)}">install guide</a></li>`).join("")}</ul>` : "";
+  const info = `<h1>Your plan is on</h1><p>${mine.length} of ${max} website${max > 1 ? "s" : ""} set up. Save this page's address. It's private.</p>${list}<p><a href="${CANCEL_URL}">Cancel my plan</a></p>`;
+  return send(mine.length < max ? signupPage(base, "", { cs, info: info + `<h2>Add ${mine.length ? "another" : "your"} website</h2>` }) : shell("Your plan", info));
+}
+function signupPage(base, ref, extra = {}) {
+  return shell("Get started", `${extra.info || "<h1>Get your install code</h1>"}<p>Takes about two minutes. You get a private dashboard and one line of code to put on your website. A consent banner is included, so visitors choose before anything is stored.</p>${extra.days ? `<p><b>Free for ${extra.days} days.</b> No card needed. After that, pick a plan to keep seeing your numbers.</p>` : ""}
 <form id="f"><input name="name" placeholder="Business name" required><input name="domain" placeholder="Your website (example.com)" required><input name="email" type="email" placeholder="Your email" required><button>Create my dashboard</button></form><div id="out"></div>
 <p style="font-size:14px;color:#6b7280">By continuing you agree to use this only on a website you own or manage, and to keep the consent banner on. Plans and pricing: <a href="${esc(base)}/#pricing">see pricing</a>.</p>
 <script>var f=document.getElementById("f"),o=document.getElementById("out");function line(t,c){var d=document.createElement(c?"code":"p");d.textContent=t;o.appendChild(d)}
-f.addEventListener("submit",function(e){e.preventDefault();var b=f.querySelector("button");b.disabled=true;b.textContent="Creating…";fetch("${esc(base)}/api/signup",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({name:f.name.value,domain:f.domain.value,email:f.email.value,ref:${JSON.stringify(validRef(ref))}})}).then(function(r){return r.json().then(function(j){return{ok:r.ok,j:j}})}).then(function(x){o.textContent="";if(!x.ok){line(x.j.error||"Something went wrong. Please try again.");b.disabled=false;b.textContent="Create my dashboard";return}
+f.addEventListener("submit",function(e){e.preventDefault();var b=f.querySelector("button");b.disabled=true;b.textContent="Creating…";fetch("${esc(base)}/api/signup",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({name:f.name.value,domain:f.domain.value,email:f.email.value,cs:${JSON.stringify(extra.cs || "")},ref:${JSON.stringify(validRef(ref))}})}).then(function(r){return r.json().then(function(j){return{ok:r.ok,j:j}})}).then(function(x){o.textContent="";if(!x.ok){line(x.j.error||"Something went wrong. Please try again.");b.disabled=false;b.textContent="Create my dashboard";return}
 line("You're set up. Save this page: the dashboard link is private.");line("1. Put this in your website's head section:");line(x.j.snippet,1);var a=document.createElement("p");a.innerHTML='2. <a></a> &nbsp;3. <a class="g"></a>';var l=a.querySelectorAll("a");l[0].href=x.j.install;l[0].textContent="Step-by-step install guide (WordPress, Shopify, Wix and more)";l[1].href=x.j.dashboard;l[1].textContent="Open your private dashboard";o.appendChild(a);f.style.display="none"}).catch(function(){o.textContent="Network error. Please try again.";b.disabled=false;b.textContent="Create my dashboard"})});</script>`);
 }
 function installPage(base, siteKey) {
@@ -2681,12 +2727,17 @@ async function signup(request, env) {
   if (!name || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email || "")) return json({ error: "Please enter your business name and a valid email." }, 400);
   if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(dom) || dom.length > 100) return json({ error: "Please enter your website like example.com." }, 400);
   await ensure(env.DB);
+  const order = b.cs ? await orderOf(env, String(b.cs)) : null;
+  if (b.cs) {
+    if (!order || order.ended) return json({ error: "We can't find an active plan for this page. Please reload it." }, 400);
+    if ((await env.DB.prepare(`SELECT COUNT(*) n FROM sites WHERE plan_cs=?`).bind(order.cs).first()).n >= (PLAN_SITES[order.offer] || 1)) return json({ error: "All the websites in your plan are set up." }, 409);
+  }
   const ip = request.headers.get("cf-connecting-ip") || "", ih = ip ? await sha(ip + "|signup") : "", day = new Date(Date.now() - 864e5).toISOString();
   const mine = (await env.DB.prepare(`SELECT COUNT(*) n FROM requests WHERE kind='signup' AND ts>=? AND ip_hash=?`).bind(day, ih).first()).n, all = (await env.DB.prepare(`SELECT COUNT(*) n FROM requests WHERE kind='signup' AND ts>=?`).bind(day).first()).n;
-  if (mine >= 3 || all >= 40) return json({ error: "Too many sign-ups right now. Please try again tomorrow or contact us." }, 429);
+  if (!order && (mine >= 3 || all >= 40)) return json({ error: "Too many sign-ups right now. Please try again tomorrow or contact us." }, 429);
   if (await env.DB.prepare(`SELECT 1 FROM sites WHERE domain=?`).bind(dom).first()) return json({ error: "That website is already set up. Contact us if you need access to it." }, 409);
   const r = await createSite(env, name, dom, null);
-  await env.DB.batch([env.DB.prepare(`UPDATE sites SET owner_email=?, report_email=?, ref=? WHERE site=?`).bind(email, email, validRef(String(b.ref || "")) || null, r.site), env.DB.prepare(`INSERT INTO requests (ts,kind,site,email,details,ip_hash) VALUES (?,?,?,?,?,?)`).bind(new Date().toISOString(), "signup", r.site, email, name + " / " + dom, ih)]);
+  await env.DB.batch([env.DB.prepare(`UPDATE sites SET owner_email=?, report_email=?, ref=?, plan_cs=? WHERE site=?`).bind(email, email, validRef(String(b.ref || "")) || null, order ? order.cs : null, r.site), env.DB.prepare(`INSERT INTO requests (ts,kind,site,email,details,ip_hash) VALUES (?,?,?,?,?,?)`).bind(new Date().toISOString(), "signup", r.site, email, name + " / " + dom, ih)]);
   SITES = null;
   const owner = await env.DB.prepare(`SELECT * FROM sites WHERE site='kv_i8uqzb5daf3u'`).first(); if (owner) await notify(env, owner, `New Who's There signup: ${name} (${dom}) ${email}${validRef(String(b.ref || "")) ? " via rep " + validRef(String(b.ref || "")) : ""}`, false);
   return json({ ok: true, snippet: `<script async src="${ORIGIN}/v.js?s=${r.site}"></script>`, dashboard: `${ORIGIN}/dash?s=${r.site}&t=${r.token}`, install: `${ORIGIN}/install?s=${r.site}` });
@@ -3021,7 +3072,7 @@ async function edge(request, env, ctx) {
 const BASE = "/whosthere";
 export default {
   async scheduled(event, env, ctx) {
-    ctx.waitUntil((async () => { await ensure(env.DB); try { await healthRun(env); } catch { } const cut = new Date(Date.now() - 730 * 864e5).toISOString(); await env.DB.batch([env.DB.prepare(`DELETE FROM events WHERE ts<?`).bind(cut), env.DB.prepare(`DELETE FROM alerts WHERE day<?`).bind(cut.slice(0, 10))]); if (new Date().getUTCDay() === 1) { const all = (await env.DB.prepare(`SELECT * FROM sites`).all()).results || []; for (const st of all) { try { await digestRun(env, st); } catch { } } } })());
+    ctx.waitUntil((async () => { await ensure(env.DB); try { await healthRun(env); } catch { } const cut = new Date(Date.now() - 730 * 864e5).toISOString(); await env.DB.batch([env.DB.prepare(`DELETE FROM events WHERE ts<?`).bind(cut), env.DB.prepare(`DELETE FROM alerts WHERE day<?`).bind(cut.slice(0, 10))]); if (new Date().getUTCDay() === 1) { const all = (await env.DB.prepare(`SELECT * FROM sites`).all()).results || []; for (const st of all) { try { if ((await access(env, st)).open) await digestRun(env, st); } catch { } } } })());
   },
   async fetch(request, env, ctx) {
     const u = new URL(request.url);
@@ -3032,6 +3083,9 @@ export default {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders() });
     try {
       if (!env.DB) return json({ error: "no DB binding" }, 500);
+      const g = await gate(request, env, u, p).catch(() => null); // If the check itself breaks, customers keep their access.
+      if (g?.stop) return g.stop;
+      if (g?.note && p === "/dash") return new HTMLRewriter().on("body", { element(el) { el.prepend(g.note, { html: true }); } }).transform(await dash(request, env));
       if (p === "/" && request.method === "GET") return new Response(LANDING, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300" } });
       if (p === "/v.js") return new Response(snippet(u.searchParams.get("s") || "", u.origin + base), { headers: { "content-type": "application/javascript; charset=utf-8", "cache-control": "public, max-age=300", ...corsHeaders() } });
       if (p === "/api/collect" && request.method === "POST") return await collect(request, env, ctx);
@@ -3059,7 +3113,7 @@ export default {
       if (p === "/sw.js") return new Response("self.addEventListener('install',function(){self.skipWaiting()});self.addEventListener('fetch',function(){});", { headers: { "content-type": "application/javascript", "cache-control": "no-store" } });
       if (p === "/live") return await live(request, env);
       if (p === "/digest") { const site = await authSite(env, u); if (!site) return new Response("Not found", { status: 404 }); const txt = u.searchParams.get("send") === "1" ? await digestRun(env, site) : await digestText(env, site); return new Response(txt, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } }); }
-      if (p === "/signup" && request.method === "GET") return signupPage(base, u.searchParams.get("ref"));
+      if (p === "/signup" && request.method === "GET") { if (u.searchParams.get("cs")) return await paidPage(env, base, u.searchParams.get("cs")); await ensure(env.DB); return signupPage(base, u.searchParams.get("ref"), { days: (await trialRule(env))?.days }); }
       if (p === "/api/signup" && request.method === "POST") return await signup(request, env);
       if (p === "/install") return installPage(base, u.searchParams.get("s"));
       if (p === "/api/request" && request.method === "POST") return await privacyRequest(request, env);
