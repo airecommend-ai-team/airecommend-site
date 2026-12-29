@@ -202,5 +202,6 @@ var o={};new FormData(f).forEach(function(v,k){o[k]=v});
 fetch(location.pathname.replace(/\/$/,"")+"/api/lead",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(o)}).then(function(r){if(!r.ok)throw 0;f.style.display="none";document.getElementById("ok").style.display="block"}).catch(function(){b.disabled=false;b.textContent="Something went wrong. Try again"})});
 })();
 </script>
+<script src="https://diy-helper.scott-tischler.workers.dev/helper.js" data-tool="whosthere" defer></script>
 </body>
 </html>

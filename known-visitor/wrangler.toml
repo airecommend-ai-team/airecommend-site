@@ -17,5 +17,10 @@ binding = "DB"
 database_name = "known-visitor"
 database_id = "a086338a-904d-4f46-a993-bcba69bc4cba"
 
+# The payment desk: is canceling open, and stop or restart one plan.
+[[services]]
+binding = "PAY"
+service = "content-studio"
+
 [triggers]
 crons = ["17 3 * * *"]

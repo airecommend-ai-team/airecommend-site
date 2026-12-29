@@ -333,7 +333,7 @@ async function settingsPage(request, env, base) {
 <p style="font-size:14px;color:#6b7280">What is sent: company name, city, the page and why it counted as hot. For people who typed their details into a form: their name, email and phone. Nothing is sent for visitors who did not accept the consent banner.</p>
 <script>var f=document.getElementById("f"),o=document.getElementById("o");function body(extra){var d={s:${JSON.stringify(site.site)},t:${JSON.stringify(site.token)}};["alert_webhook","crm_url","hubspot_token","report_email"].forEach(function(k){var v=f[k].value;if(k==="hubspot_token"&&v==="")return;d[k]=v});for(var k in extra)d[k]=extra[k];return JSON.stringify(d)}
 function post(path,extra){fetch("${esc(base)}"+path,{method:"POST",headers:{"content-type":"application/json"},body:body(extra)}).then(function(r){return r.json()}).then(function(j){o.textContent=j.ok?(j.message||"Saved."):(j.error||"Could not save.")}).catch(function(){o.textContent="Network error."})}
-f.addEventListener("submit",function(e){e.preventDefault();post("/api/settings")});document.getElementById("t").onclick=function(){post("/api/crm-test")}</script>`);
+f.addEventListener("submit",function(e){e.preventDefault();post("/api/settings")});document.getElementById("t").onclick=function(){post("/api/crm-test")}</script>${await planBox(env, await orderOf(env, site.plan_cs), { s: site.site, t: site.token })}${HELPER}`);
 }
 async function saveSettings(request, env) {
   let b; try { b = await request.json(); } catch { return json({ error: "bad request" }, 400); }
@@ -372,6 +372,55 @@ const PLAN_SITES = { whosthere_starter: 1, whosthere_growth: 3, whosthere_pro: 1
 const PAY = [["Starter", "1 website", "7sYeVd9VXcwt0czaWr1ck0H"], ["Growth", "up to 3 websites", "14A00j3xzgMJbVhaWr1ck0I"], ["Pro", "up to 10 websites", "9B614nfghdAx5wTaWr1ck0J"], ["Agency", "up to 50 websites", "aFa4gz1prcwt9N9d4z1ck0K"]];
 const GATED = new Set(["/dash", "/dash.csv", "/dash.json", "/live", "/company", "/digest", "/crm", "/crm/lead", "/api/crm/update"]);
 const CANCEL_URL = "https://diy-helper.scott-tischler.workers.dev/book?tool=whosthere&amp;plan=cancel";
+const HELPER = `<script src="https://diy-helper.scott-tischler.workers.dev/helper.js" data-tool="whosthere" defer></script>`;
+const LEGAL = `<p style="font-size:14px"><a href="https://www.airecommend.ai/privacy" target="_blank" rel="noopener">Privacy policy</a> · <a href="https://www.airecommend.ai/terms" target="_blank" rel="noopener">Terms</a></p>`;
+// ---- Owners cancel their own plan. content-studio (repo workers) holds the only Stripe key and changes one subscription when asked (service binding PAY).
+const endsKey = sub => "ends|" + sub;
+async function planBox(env, o, who) {
+  if (!o || o.ended) return "";
+  const canStop = /^sub_[A-Za-z0-9]+$/.test(o.sub || "") && env.PAY && (await env.PAY.fetch("https://plans.internal/open").then(r => r.json()).catch(() => ({}))).cancel === true;
+  if (!canStop) return `<p><a href="${CANCEL_URL}">Cancel my plan</a></p>`;
+  const ends = Number((await env.DB.prepare(`SELECT v FROM settings WHERE k=?`).bind(endsKey(o.sub)).first())?.v || 0), send = JSON.stringify({ ...who, stop: !ends }).replace(/</g, "\\u003c");
+  return `<div class="c">${ends ? `<b>Your plan is ending</b><p>You won't be charged again. It stays on ${ends > 1 ? "until " + longDay(ends) : "until the end of the month you paid for"}.</p><button type="button" id="pl">Keep my plan after all</button>` : `<details><summary>Cancel my plan</summary><p>You keep everything until the end of the month you already paid for. After that you won't be charged again, and your dashboard closes.</p><button type="button" id="pl">Yes, cancel my plan</button></details>`}<p id="plm" role="status"></p></div>
+<script>document.getElementById("pl").addEventListener("click",function(){var b=this,m=document.getElementById("plm");b.disabled=true;m.textContent="One moment...";fetch("${BASE}/api/plan",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(${send})}).then(function(r){return r.json()}).then(function(j){if(j.ok){location.reload();return}m.textContent=j.error;b.disabled=false}).catch(function(){m.textContent="That did not go through, so nothing changed. Please try again.";b.disabled=false})})</script>`;
+}
+async function changePlan(request, env) {
+  const b = await request.json().catch(() => ({})), no = m => json({ error: m }, 400);
+  if (typeof b.stop !== "boolean") return no("Please try again.");
+  await ensure(env.DB);
+  let cs = String(b.cs || "");
+  if (!cs) {
+    const site = await env.DB.prepare(`SELECT * FROM sites WHERE site=?`).bind(String(b.s || "")).first();
+    if (!site || !b.t || String(b.t) !== site.token) return no("Please open this page from your private link again.");
+    cs = site.plan_cs || "";
+  }
+  const o = await orderOf(env, cs);
+  if (!o || o.ended || !env.PAY || !/^sub_[A-Za-z0-9]+$/.test(o.sub || "")) return no("We couldn't find an active plan here. Please use the help button.");
+  try {
+    const r = await env.PAY.fetch("https://plans.internal/stop", { method: "POST", body: JSON.stringify({ sub: o.sub, stop: b.stop }) }), x = await r.json();
+    if (!r.ok || x.id !== o.sub || x.cancel_at_period_end !== b.stop) throw new Error(r.status + " " + (x.error?.code || ""));
+    const ends = Number(x.cancel_at || x.current_period_end || x.items?.data?.[0]?.current_period_end || 0) * 1000 || 1;
+    if (b.stop) await env.DB.prepare(`INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`).bind(endsKey(o.sub), String(ends)).run();
+    else await env.DB.prepare(`DELETE FROM settings WHERE k=?`).bind(endsKey(o.sub)).run();
+    return json({ ok: true });
+  } catch (e) { console.error("plan change failed", String(e && e.message).slice(0, 120)); return no("That did not go through, so nothing changed. Please try again, or use the help button."); }
+}
+// ---- Lost dashboard links. The answer is the same whether or not the email is known. ai-tracker (repo workers) reads lost_asks every hour and emails the link.
+async function lostPage(request, env, base) {
+  const form = err => shell("Find my dashboard", `<h1>Find my dashboard</h1><p>Type the email you signed up with. We send your private link only to that address.</p>${err ? `<p role="alert"><b>${err}</b></p>` : ""}<form method="post" action="${esc(base)}/lost"><input name="email" type="email" aria-label="Your email" autocomplete="email" placeholder="Your email" maxlength="200" required><button>Send my link</button></form>${LEGAL}${HELPER}`);
+  if (request.method !== "POST") return form("");
+  const o = request.headers.get("origin"); if (o && o !== new URL(request.url).origin) return new Response("Forbidden", { status: 403 });
+  const email = String((await request.formData().catch(() => new FormData())).get("email") || "").trim().toLowerCase().slice(0, 200);
+  if (!/^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]{2,}$/.test(email)) return form("That email address does not look right.");
+  await ensure(env.DB);
+  const ih = await sha((request.headers.get("cf-connecting-ip") || "") + "|lost"), day = new Date(Date.now() - 864e5).toISOString();
+  const n = await env.DB.prepare(`SELECT COUNT(*) n, SUM(ip_hash=?2) mine FROM requests WHERE kind='lost' AND ts>=?1`).bind(day, ih).first();
+  if (n.n >= 50 || (n.mine || 0) >= 3) return form("That's a lot of requests today. Please try again tomorrow.");
+  await env.DB.batch([env.DB.prepare(`CREATE TABLE IF NOT EXISTS lost_asks (email TEXT PRIMARY KEY, at INTEGER NOT NULL)`),
+    env.DB.prepare(`INSERT INTO requests (ts,kind,site,email,details,ip_hash) VALUES (?,'lost','','','',?)`).bind(new Date().toISOString(), ih)]);
+  await env.DB.prepare(`INSERT OR IGNORE INTO lost_asks(email,at) SELECT ?1,?2 WHERE EXISTS (SELECT 1 FROM sites WHERE lower(owner_email)=?1)`).bind(email, Date.now()).run();
+  return shell("Thank you", `<h1>Thank you</h1><p>If a website is set up under that email, we'll send its private link there within about an hour. Please check your spam folder too.</p>`);
+}
 const orderOf = (env, cs) => /^cs_[A-Za-z0-9_]{10,200}$/.test(cs || "") ? env.DB.prepare(`SELECT * FROM paid WHERE cs=?`).bind(cs).first() : null;
 async function trialRule(env) {
   const [d, from] = String((await env.DB.prepare(`SELECT v FROM settings WHERE k='trial'`).first())?.v || "").split("|"), days = Number(d);
@@ -406,13 +455,13 @@ async function paidPage(env, base, cs) {
   if (o.ended) return send(shell("Your plan has ended", `<h1>Your plan has ended</h1><p>You won't be charged again. You can start a new plan from your dashboard.</p>`));
   const mine = (await env.DB.prepare(`SELECT site,name,token FROM sites WHERE plan_cs=? ORDER BY created`).bind(cs).all()).results || [], max = PLAN_SITES[o.offer] || 1;
   const list = mine.length ? `<ul>${mine.map(x => `<li><b>${esc(x.name)}</b>: <a href="${base}/dash?s=${esc(x.site)}&amp;t=${esc(x.token)}">Open dashboard</a> or <a href="${base}/install?s=${esc(x.site)}">install guide</a></li>`).join("")}</ul>` : "";
-  const info = `<h1>Your plan is on</h1><p>${mine.length} of ${max} website${max > 1 ? "s" : ""} set up. Save this page's address. It's private.</p>${list}<p><a href="${CANCEL_URL}">Cancel my plan</a></p>`;
+  const info = `<h1>Your plan is on</h1><p>${mine.length} of ${max} website${max > 1 ? "s" : ""} set up. Save this page's address. It's private.</p>${list}${await planBox(env, o, { cs })}`;
   return send(mine.length < max ? signupPage(base, "", { cs, info: info + `<h2>Add ${mine.length ? "another" : "your"} website</h2>` }) : shell("Your plan", info));
 }
 function signupPage(base, ref, extra = {}) {
   return shell("Get started", `${extra.info || "<h1>Get your install code</h1>"}<p>Takes about two minutes. You get a private dashboard and one line of code to put on your website. A consent banner is included, so visitors choose before anything is stored.</p>${extra.days ? `<p><b>Free for ${extra.days} days.</b> No card needed. After that, pick a plan to keep seeing your numbers.</p>` : ""}
 <form id="f"><input name="name" aria-label="Business name" autocomplete="organization" placeholder="Business name" required><input name="domain" aria-label="Your website" placeholder="Your website (example.com)" required><input name="email" type="email" aria-label="Your email" autocomplete="email" placeholder="Your email" required><button>Create my dashboard</button></form><div id="out"></div>
-<p style="font-size:14px;color:#6b7280">By continuing you agree to use this only on a website you own or manage, and to keep the consent banner on. Plans and pricing: <a href="${esc(base)}/#pricing">see pricing</a>.</p>
+<p style="font-size:14px;color:#6b7280">By continuing you agree to use this only on a website you own or manage, and to keep the consent banner on. Plans and pricing: <a href="${esc(base)}/#pricing">see pricing</a>.</p><p style="font-size:14px">Already signed up? <a href="${esc(base)}/lost">Find my dashboard</a></p>${LEGAL}${HELPER}
 <script>var f=document.getElementById("f"),o=document.getElementById("out");
 function keep(v){try{v?localStorage.setItem("whosthere",JSON.stringify(v)):localStorage.removeItem("whosthere")}catch(e){}}
 (function(){var v=null;try{v=JSON.parse(localStorage.getItem("whosthere"))}catch(e){}
@@ -434,7 +483,7 @@ ${li("Webflow", ["Project settings, then Custom code.", "Paste in Head code, sav
 ${li("Any other site", ["Paste it before the closing &lt;/head&gt; tag of your pages, or ask your web person to."])}
 <div class="c"><b>Not technical?</b> <a href="${base}/install-help">We will install it for you</a>.</div>
 <div class="c ok"><b>Check it worked:</b> open your website, and you should see the privacy banner at the bottom. Then your dashboard starts counting.</div>
-<div class="c"><b>Add this to your privacy policy:</b> We use Who's There analytics (AIrecommend.ai). With your consent it stores a random ID in your browser and records pages viewed, approximate location and, for business networks, the organization name. Without consent we only count visits anonymously. Details and choices: ${esc(ORIGIN)}/privacy?s=${esc(key)}</div>`);
+<div class="c"><b>Add this to your privacy policy:</b> We use Who's There analytics (AIrecommend.ai). With your consent it stores a random ID in your browser and records pages viewed, approximate location and, for business networks, the organization name. Without consent we only count visits anonymously. Details and choices: ${esc(ORIGIN)}/privacy?s=${esc(key)}</div>${HELPER}`);
 }
 async function signup(request, env) {
   let b; try { b = await request.json(); } catch { return json({ error: "Please fill in every field." }, 400); }
@@ -830,6 +879,8 @@ export default {
       if (p === "/digest") { const site = await authSite(env, u); if (!site) return new Response("Not found", { status: 404 }); const txt = u.searchParams.get("send") === "1" ? await digestRun(env, site) : await digestText(env, site); return new Response(txt, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } }); }
       if (p === "/signup" && request.method === "GET") { if (u.searchParams.get("cs")) return await paidPage(env, base, u.searchParams.get("cs")); await ensure(env.DB); return signupPage(base, u.searchParams.get("ref"), { days: (await trialRule(env))?.days }); }
       if (p === "/api/signup" && request.method === "POST") return await signup(request, env);
+      if (p === "/lost" && (request.method === "GET" || request.method === "POST")) return await lostPage(request, env, base);
+      if (p === "/api/plan" && request.method === "POST") return await changePlan(request, env);
       if (p === "/install") return installPage(base, u.searchParams.get("s"));
       if (p === "/api/request" && request.method === "POST") return await privacyRequest(request, env);
       if (p === "/health") { const h = await healthCheck(env); return json({ service: "known-visitor", ...h }, h.ok ? 200 : 503); }
