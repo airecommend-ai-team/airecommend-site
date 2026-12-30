@@ -431,11 +431,11 @@ async function access(env, site) {
   const rule = await trialRule(env); if (!rule || site.plan_cs === "house") return { open: true };
   const o = await orderOf(env, site.plan_cs); if (o && !o.ended) return { open: true };
   const until = Math.max(Date.parse(site.created) || 0, rule.from) + rule.days * 864e5;
-  return { open: Date.now() < until, until };
+  return { open: Date.now() < until, until, had: !!o };
 }
 const longDay = ms => new Date(ms).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "America/Chicago" });
 const payLinks = site => `<ul>${PAY.map(([n, w, id]) => `<li><a href="https://buy.stripe.com/${id}?client_reference_id=${esc(site.site)}" rel="noopener">${n}</a>: ${w}</li>`).join("")}</ul>`;
-const lockedPage = site => shell("Your free time is over", `<h1>Your free time with ${esc(brandOf(site))} is over</h1><p>Your numbers for ${esc(site.name)} are safe, and we're still counting. Pick a plan to see them again.</p>${payLinks(site)}<p>Prices are on the next page before you pay. The page opens again within a minute of paying by card.</p>`);
+const lockedPage = (site, had) => shell(had ? "Your plan has ended" : "Your free time is over", `<h1>${had ? "Your plan has ended" : `Your free time with ${esc(brandOf(site))} is over`}</h1>${had ? "<p>You won't be charged again.</p>" : ""}<p>Your numbers for ${esc(site.name)} are safe, and we're still counting. Pick a plan to see them again.</p>${payLinks(site)}<p>Prices are on the next page before you pay. The page opens again within a minute of paying by card.</p>`);
 // Checks one private page. Returns null to let it through, or the answer to send instead.
 async function gate(request, env, u, p) {
   if (!GATED.has(p)) return null;
@@ -444,8 +444,8 @@ async function gate(request, env, u, p) {
   await ensure(env.DB);
   const site = await env.DB.prepare(`SELECT * FROM sites WHERE site=?`).bind(key).first(); if (!site || !tok || tok !== site.token) return null;
   const a = await access(env, site); if (a.open) return a.until ? { note: `<p style="margin:0;padding:10px 16px;background:#fff4d6;color:#5c3d00;font:15px/1.5 system-ui,sans-serif">Free until ${longDay(a.until)}. Pick a plan to keep going: ${PAY.map(([n, , id]) => `<a style="color:#5c3d00" href="https://buy.stripe.com/${id}?client_reference_id=${esc(site.site)}" rel="noopener">${n}</a>`).join(", ")}.</p>` } : null;
-  if (p === "/dash" || p === "/company" || p === "/crm" || p === "/crm/lead") { const r = lockedPage(site); return { stop: new Response(r.body, { status: 402, headers: r.headers }) }; }
-  return { stop: json({ error: "Your free time is over. Open your dashboard to pick a plan." }, 402) };
+  if (p === "/dash" || p === "/company" || p === "/crm" || p === "/crm/lead") { const r = lockedPage(site, a.had); return { stop: new Response(r.body, { status: 402, headers: r.headers }) }; }
+  return { stop: json({ error: a.had ? "Your plan has ended. Open your dashboard to pick a new one." : "Your free time is over. Open your dashboard to pick a plan." }, 402) };
 }
 async function paidPage(env, base, cs) {
   await ensure(env.DB);
